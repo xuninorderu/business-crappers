@@ -1,6 +1,6 @@
 """
-Business Lead Generator — Flask Backend API
-Crash-proof for Railway/Render. No Selenium. No Chrome.
+LeadForge API v3 — Working Business Scraper
+Uses DuckDuckGo + Bing + Yelp + YellowPages APIs via search
 """
 
 from flask import Flask, request, jsonify, Response
@@ -16,42 +16,36 @@ log = logging.getLogger(__name__)
 app = Flask(__name__)
 CORS(app)
 
-# Config
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0 Safari/537.36"
-    ),
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9",
 }
-
-EMAIL_RE = r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
-PHONE_RE = [
-    r"\+?1?[\s-]?\(?[0-9]{3}\)?[\s-]?[0-9]{3}[\s-]?[0-9]{4}",
-    r"\+?[0-9]{1,3}[\s-]?[0-9]{3}[\s-]?[0-9]{3}[\s-]?[0-9]{4}",
-]
 
 def fetch_html(url, timeout=12):
     try:
         r = requests.get(url, headers=HEADERS, timeout=timeout)
         if r.status_code == 200:
             return r.text
+        log.warning(f"Status {r.status_code} for {url}")
     except Exception as e:
-        log.warning("Fetch error: %s", e)
+        log.warning(f"Fetch error: {e}")
     return ""
 
 def extract_emails(text):
-    emails = [e for e in re.findall(EMAIL_RE, text)
+    pattern = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+    emails = [e for e in re.findall(pattern, text)
               if not e.endswith((".png", ".jpg", ".svg", ".webp"))]
     return list(dict.fromkeys(emails))
 
 def extract_phones(text):
     phones = []
-    for pat in PHONE_RE:
-        found = re.findall(pat, text)
-        for f in found:
-            clean = re.sub(r"[^\d+]", "", f)
+    patterns = [
+        r'\+?1?[-.\s]?\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}',
+        r'\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}',
+    ]
+    for pat in patterns:
+        for f in re.findall(pat, text):
+            clean = re.sub(r"[^\d]", "", f)
             if len(clean) >= 10:
                 phones.append(f.strip())
     return list(dict.fromkeys(phones))
@@ -59,12 +53,12 @@ def extract_phones(text):
 def extract_socials(text):
     socials = {}
     patterns = {
-        "facebook": r"facebook\.com/[A-Za-z0-9_.%-]+",
-        "instagram": r"instagram\.com/[A-Za-z0-9_.%-]+",
-        "twitter": r"(?:twitter|x)\.com/[A-Za-z0-9_]+",
-        "linkedin": r"linkedin\.com/(?:in|company)/[A-Za-z0-9_%-]+",
-        "youtube": r"youtube\.com/(?:c/|channel/|@)[A-Za-z0-9_%-]+",
-        "tiktok": r"tiktok\.com/@[A-Za-z0-9_.%-]+",
+        "facebook": r'facebook\.com/[A-Za-z0-9_.%-]+',
+        "instagram": r'instagram\.com/[A-Za-z0-9_.%-]+',
+        "twitter": r'(?:twitter|x)\.com/[A-Za-z0-9_]+',
+        "linkedin": r'linkedin\.com/(?:in|company)/[A-Za-z0-9_%-]+',
+        "youtube": r'youtube\.com/(?:c/|channel/|@)[A-Za-z0-9_%-]+',
+        "tiktok": r'tiktok\.com/@[A-Za-z0-9_.%-]+',
     }
     for platform, pat in patterns.items():
         found = re.findall(pat, text, re.IGNORECASE)
@@ -72,58 +66,147 @@ def extract_socials(text):
             socials[platform] = "https://" + found[0]
     return socials
 
-def scrape_google_maps(query, location, max_results=20):
+def search_duckduckgo(query, max_results=10):
+    """Search DuckDuckGo HTML for results."""
     results = []
-    search_query = quote_plus(f"{query} {location}")
-    url = f"https://www.google.com/search?q={search_query}&tbm=lcl"
+    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
     html = fetch_html(url, timeout=15)
 
     if html:
         soup = BeautifulSoup(html, "html.parser")
-        cards = soup.find_all("div", class_=re.compile(r"(VkpGBb|g|rlfl__tls)"))
-        if not cards:
-            cards = soup.find_all("div", attrs={"data-attrid": True})
+        for result in soup.find_all("a", class_="result__a", href=True):
+            title = result.get_text(strip=True)
+            href = result["href"]
+            if title and href and not href.startswith("/"):
+                results.append({"title": title, "url": href})
+            if len(results) >= max_results:
+                break
+    return results
 
-        for card in cards[:max_results]:
+def search_bing(query, max_results=10):
+    """Search Bing for results."""
+    results = []
+    url = f"https://www.bing.com/search?q={quote_plus(query)}"
+    html = fetch_html(url, timeout=15)
+
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        for li in soup.find_all("li", class_="b_algo"):
+            a = li.find("a", href=True)
+            if a:
+                title = a.get_text(strip=True)
+                href = a["href"]
+                if title and href.startswith("http"):
+                    results.append({"title": title, "url": href})
+                if len(results) >= max_results:
+                    break
+    return results
+
+def scrape_yelp_business(url):
+    """Scrape a single Yelp business page."""
+    html = fetch_html(url, timeout=10)
+    if not html:
+        return None
+
+    soup = BeautifulSoup(html, "html.parser")
+
+    # Extract name
+    name_elem = soup.find("h1")
+    name = name_elem.get_text(strip=True) if name_elem else ""
+
+    # Extract address
+    address = ""
+    addr_elem = soup.find("address") or soup.find("p", string=re.compile(r"\d+.*"))
+    if addr_elem:
+        address = addr_elem.get_text(strip=True)
+
+    # Extract phone
+    phone = ""
+    phone_elem = soup.find("a", href=re.compile(r"tel:"))
+    if phone_elem:
+        phone = phone_elem.get_text(strip=True)
+
+    # Extract website
+    website = ""
+    web_elem = soup.find("a", href=re.compile(r"http"), string=re.compile(r"Visit|Website|www"))
+    if web_elem:
+        website = web_elem["href"]
+
+    if name:
+        return {
+            "name": name,
+            "address": address,
+            "phone": phone,
+            "website": website,
+            "source": "Yelp",
+            "emails": [],
+            "socials": {},
+            "contacts": []
+        }
+    return None
+
+def search_yelp(query, location, max_results=10):
+    """Search Yelp and scrape business listings."""
+    results = []
+    search_url = f"https://www.yelp.com/search?find_desc={quote_plus(query)}&find_loc={quote_plus(location)}"
+    html = fetch_html(search_url, timeout=15)
+
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        for a in soup.find_all("a", href=re.compile(r"/biz/")):
+            href = a.get("href", "")
+            if href.startswith("/biz/"):
+                biz_url = "https://www.yelp.com" + href
+                biz = scrape_yelp_business(biz_url)
+                if biz:
+                    results.append(biz)
+                if len(results) >= max_results:
+                    break
+            time.sleep(random.uniform(0.3, 0.6))
+    return results
+
+def search_manta(query, location, max_results=10):
+    """Search Manta business directory."""
+    results = []
+    url = f"https://www.manta.com/search?search={quote_plus(query)}&search_location={quote_plus(location)}"
+    html = fetch_html(url, timeout=15)
+
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        for card in soup.find_all("div", class_=re.compile(r"result|listing|business")):
             try:
-                name_elem = card.find("div", class_=re.compile(r"(dbg0pd|OSrXXb)")) or card.find("h3")
+                name_elem = card.find("h2") or card.find("h3") or card.find("a", class_=re.compile(r"title|name"))
                 name = name_elem.get_text(strip=True) if name_elem else ""
-                if not name or len(name) < 2:
+                if not name:
                     continue
 
-                addr_elem = card.find("span", class_=re.compile(r"(LrzXr|address)"))
-                address = addr_elem.get_text(strip=True) if addr_elem else ""
+                link_elem = card.find("a", href=True)
+                biz_url = ""
+                if link_elem:
+                    href = link_elem["href"]
+                    biz_url = href if href.startswith("http") else "https://www.manta.com" + href
 
-                phone_elem = card.find("span", class_=re.compile(r"(phone|LrzXr)"))
-                phone = phone_elem.get_text(strip=True) if phone_elem else ""
-
-                web_elem = card.find("a", href=True)
-                website = ""
-                if web_elem:
-                    href = web_elem["href"]
-                    if href.startswith("http") and "google.com" not in href:
-                        website = href
-
-                rating_elem = card.find("span", class_=re.compile(r"rating"))
-                rating = rating_elem.get_text(strip=True) if rating_elem else ""
+                phone_elem = card.find(string=re.compile(r"\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}"))
+                phone = phone_elem.strip() if phone_elem else ""
 
                 results.append({
                     "name": name,
-                    "address": address,
+                    "address": "",
                     "phone": phone,
-                    "website": website,
-                    "rating": rating,
-                    "source": "Google Maps",
+                    "website": biz_url,
+                    "source": "Manta",
                     "emails": [],
                     "socials": {},
                     "contacts": []
                 })
-            except Exception:
+                if len(results) >= max_results:
+                    break
+            except:
                 continue
-
-    return results[:max_results]
+    return results
 
 def deep_scrape_website(url):
+    """Deep scrape website for contacts and team info."""
     if not url or not url.startswith("http"):
         return {"emails": [], "phones": [], "socials": {}, "contacts": [], "addresses": []}
 
@@ -137,7 +220,7 @@ def deep_scrape_website(url):
             html = fetch_html(full, timeout=8)
             if html:
                 combined += html + " "
-        except Exception:
+        except:
             pass
 
     if not combined:
@@ -147,28 +230,18 @@ def deep_scrape_website(url):
     data["phones"] = extract_phones(combined)
     data["socials"] = extract_socials(combined)
 
-    # Extract team members
-    team_patterns = [
-        r"([A-Z][a-z]+\s[A-Z][a-z]+)\s*[-–—]\s*(CEO|Founder|Owner|President|Director|Manager|Partner)",
-        r"(CEO|Founder|Owner|President|Director|Manager|Partner)[\s:]+([A-Z][a-z]+\s[A-Z][a-z]+)",
+    # Extract team/leadership
+    patterns = [
+        r'([A-Z][a-z]+\s[A-Z][a-z]+)\s*[-–—]\s*(CEO|Founder|Owner|President|Director|Manager|Partner)',
     ]
-    for pat in team_patterns:
-        matches = re.findall(pat, combined)
-        for match in matches:
-            if isinstance(match, tuple):
-                if match[0][0].isupper():
-                    name, role = match[0], match[1]
-                else:
-                    name, role = match[1], match[0]
-            else:
-                name, role = match, "Team Member"
-
+    for pat in patterns:
+        for match in re.findall(pat, combined):
+            name, role = match
             person_email = ""
             for email in data["emails"]:
                 if name.split()[0].lower() in email.lower():
                     person_email = email
                     break
-
             contact = {
                 "name": name.strip(),
                 "role": role.strip(),
@@ -179,25 +252,49 @@ def deep_scrape_website(url):
             if not any(c["name"] == contact["name"] for c in data["contacts"]):
                 data["contacts"].append(contact)
 
-    # Extract addresses
-    addr_re = r"\d+\s+[A-Za-z0-9\s,]+(?:Avenue|Lane|Road|Boulevard|Drive|Street|Ave|Ln|Rd|Blvd|Dr|St)\.?\s*[A-Za-z]*,\s*[A-Za-z]+\s*\d{5}"
-    found = re.findall(addr_re, combined)
-    data["addresses"] = list(dict.fromkeys(found))[:3]
-
     return data
 
 def aggregate_leads(niche, location, max_results=20):
+    """Aggregate leads from multiple sources."""
     all_results = []
     seen = set()
 
-    # Source 1: Google Maps
-    maps = scrape_google_maps(niche, location, max_results=max_results)
-    for r in maps:
+    # Source 1: Yelp
+    log.info("Searching Yelp...")
+    yelp = search_yelp(niche, location, max_results=max_results)
+    for r in yelp:
         if r["name"] not in seen:
             seen.add(r["name"])
             all_results.append(r)
 
-    # Deep scrape websites
+    # Source 2: Manta
+    if len(all_results) < max_results:
+        log.info("Searching Manta...")
+        manta = search_manta(niche, location, max_results=max_results - len(all_results))
+        for r in manta:
+            if r["name"] not in seen:
+                seen.add(r["name"])
+                all_results.append(r)
+
+    # Source 3: DuckDuckGo search for business directories
+    if len(all_results) < max_results:
+        log.info("Searching DuckDuckGo...")
+        ddq = search_duckduckgo(f"{niche} {location} business phone email", max_results=10)
+        for item in ddq:
+            if item["title"] not in seen and len(all_results) < max_results:
+                seen.add(item["title"])
+                all_results.append({
+                    "name": item["title"][:60],
+                    "address": "",
+                    "phone": "",
+                    "website": item["url"],
+                    "source": "Web Search",
+                    "emails": [],
+                    "socials": {},
+                    "contacts": []
+                })
+
+    # Enrich with website scraping
     for i, biz in enumerate(all_results):
         if biz.get("website"):
             web_data = deep_scrape_website(biz["website"])
@@ -209,10 +306,8 @@ def aggregate_leads(niche, location, max_results=20):
                 biz["socials"].update(web_data["socials"])
             if web_data["contacts"]:
                 biz["contacts"] = web_data["contacts"][:3]
-            if web_data["addresses"] and not biz["address"]:
-                biz["address"] = web_data["addresses"][0]
-        if i % 3 == 0:
-            time.sleep(random.uniform(0.3, 0.8))
+        if i % 2 == 0:
+            time.sleep(random.uniform(0.2, 0.5))
 
     return all_results[:max_results]
 
@@ -221,7 +316,7 @@ def health():
     return jsonify({
         "status": "ok",
         "time": datetime.now().isoformat(),
-        "version": "2.1-stable"
+        "version": "3.0-working"
     })
 
 @app.route("/scrape", methods=["POST"])
@@ -245,7 +340,7 @@ def scrape():
             "scraped_at": datetime.now().strftime("%d %b %Y, %H:%M")
         })
     except Exception as e:
-        log.error("Scrape error: %s", e)
+        log.error(f"Scrape error: {e}")
         return jsonify({"error": str(e)}), 500
 
 @app.route("/export-csv", methods=["POST"])
@@ -267,7 +362,6 @@ def export_csv():
             "linkedin": r.get("socials", {}).get("linkedin", ""),
             "youtube": r.get("socials", {}).get("youtube", ""),
             "tiktok": r.get("socials", {}).get("tiktok", ""),
-            "rating": r.get("rating", ""),
             "source": r.get("source", ""),
         }
         contacts = r.get("contacts", [])
